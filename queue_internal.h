@@ -7,7 +7,6 @@
  */
 typedef struct __message_t__ {
     size_t  len;
-    size_t  seq;
 } message_t;
 
 #endif

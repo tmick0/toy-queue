@@ -97,7 +97,11 @@ void queue_init(queue_t *q, size_t s) {
     q->head = 0;
     q->tail = 0;
     q->head_seq = 0;
-    q->tail_seq = 0;
+    q->readable_waiters = 0;
+    q->writeable_waiters = 0;
+    q->writeable_signaled = 0;
+    q->oversized_waiters = 0;
+    q->readable_pending = 0;
 }
 
 void queue_destroy(queue_t *q) {
@@ -131,13 +135,17 @@ void queue_put(queue_t *q, uint8_t *buffer, size_t size) {
     
     // Wait for space to become available
     while(q->size - (q->tail - q->head) < size + sizeof(message_t)) {
+        q->writeable_waiters++;
         pthread_cond_wait(&q->writeable, &q->lock);
+        q->writeable_waiters--;
+        if(q->writeable_signaled > 0) {
+            q->writeable_signaled--;
+        }
     }
     
     // Construct header
     message_t m;
     m.len = size;
-    m.seq = q->tail_seq++;
     
     // Write message
     memcpy(&q->buffer[q->tail                    ], &m,     sizeof(message_t));
@@ -146,7 +154,11 @@ void queue_put(queue_t *q, uint8_t *buffer, size_t size) {
     // Increment write index
     q->tail  += size + sizeof(message_t);
     
-    pthread_cond_signal(&q->readable);
+    // Wake at most one waiting consumer while a wakeup is not already in flight
+    if(q->readable_waiters > 0 && !q->readable_pending) {
+        q->readable_pending = 1;
+        pthread_cond_signal(&q->readable);
+    }
     pthread_mutex_unlock(&q->lock);
 }
 
@@ -159,7 +171,10 @@ size_t queue_get(queue_t *q, uint8_t *buffer, size_t max) {
     
         // Wait for a message to arrive
         while((q->tail - q->head) == 0){
+            q->readable_waiters++;
             pthread_cond_wait(&q->readable, &q->lock);
+            q->readable_waiters--;
+            q->readable_pending = 0;
         }
         
         // Read message header
@@ -167,8 +182,20 @@ size_t queue_get(queue_t *q, uint8_t *buffer, size_t max) {
         
         // Message too long, wait for someone else to consume it
         if(m.len > max){
-            while(q->head_seq == m.seq) {
+            const size_t seq = q->head_seq;
+            if(q->readable_waiters > 0 && !q->readable_pending) {
+                q->readable_pending = 1;
+                pthread_cond_signal(&q->readable);
+            }
+            while(q->head_seq == seq) {
+                q->writeable_waiters++;
+                q->oversized_waiters++;
                 pthread_cond_wait(&q->writeable, &q->lock);
+                q->oversized_waiters--;
+                q->writeable_waiters--;
+                if(q->writeable_signaled > 0) {
+                    q->writeable_signaled--;
+                }
             }
             continue;
         }
@@ -190,7 +217,22 @@ size_t queue_get(queue_t *q, uint8_t *buffer, size_t max) {
         q->tail -= q->size;
     }
     
-    pthread_cond_signal(&q->writeable);
+    // Pass the readable baton if messages remain for other sleeping consumers
+    if(q->readable_waiters > 0 && !q->readable_pending && q->head != q->tail) {
+        q->readable_pending = 1;
+        pthread_cond_signal(&q->readable);
+    }
+    
+    // Wake waiters on writeable only when needed
+    if(q->writeable_waiters > 0) {
+        if(q->oversized_waiters > 0) {
+            q->writeable_signaled = q->writeable_waiters;
+            pthread_cond_broadcast(&q->writeable);
+        } else if(q->writeable_waiters > q->writeable_signaled) {
+            q->writeable_signaled++;
+            pthread_cond_signal(&q->writeable);
+        }
+    }
     pthread_mutex_unlock(&q->lock);
     
     return m.len;

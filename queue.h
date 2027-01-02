@@ -21,8 +21,12 @@ typedef struct __queue_t__ {
     // sequence number of next consumable message
     size_t head_seq;
     
-    // sequence number of last written message
-    size_t tail_seq;
+    // active waiter and pending wakeup tracking (protected by lock)
+    unsigned int readable_waiters;
+    unsigned int writeable_waiters;
+    unsigned int writeable_signaled;
+    unsigned int oversized_waiters;
+    unsigned char readable_pending;
     
     // synchronization primitives
     pthread_cond_t readable;
